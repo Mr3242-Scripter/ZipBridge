@@ -343,9 +343,39 @@ final class UploadViewModel: ObservableObject {
         repo: String,
         branch: String
     ) async {
-        let batches = makeBatches(from: eligible, limitBytes: fastModeBatchLimit)
-        var finishedThisRun = 0
         let total = max(eligible.count, 1)
+        var finishedThisRun = 0
+        var pending = eligible
+
+        // Resume support: one tree fetch tells us what is already in the
+        // repository; files whose Git blob SHA already matches are skipped
+        // instead of being re-uploaded after an interruption.
+        if let tree = try? await client.remoteTree(owner: owner, repo: repo, branch: branch),
+           !tree.truncated {
+            var remoteSHAs: [String: String] = [:]
+            for item in tree.tree where item.type == "blob" {
+                if let sha = item.sha { remoteSHAs[item.path] = sha }
+            }
+            if !remoteSHAs.isEmpty {
+                currentAction = "Checking already-uploaded files…"
+                let candidates = eligible.filter { remoteSHAs[$0.relativePath] != nil }
+                let already = await Task.detached(priority: .userInitiated) {
+                    Self.identicalPaths(candidates, remoteSHAs: remoteSHAs)
+                }.value
+                if !already.isEmpty {
+                    uploadedPaths.formUnion(already)
+                    var updatedFailures = failedPaths
+                    for path in already { updatedFailures.removeValue(forKey: path) }
+                    failedPaths = updatedFailures
+                    finishedThisRun += already.count
+                    progress = Double(finishedThisRun) / Double(total)
+                    append("Resume: skipped \(already.count) file(s) already identical in the repository.")
+                    pending = eligible.filter { !already.contains($0.relativePath) }
+                }
+            }
+        }
+
+        let batches = makeBatches(from: pending, limitBytes: fastModeBatchLimit)
 
         for (batchIndex, batch) in batches.enumerated() {
             if Task.isCancelled { return }
@@ -353,58 +383,84 @@ final class UploadViewModel: ObservableObject {
             currentAction = "Fast upload batch \(batchIndex + 1)/\(batches.count) (\(batch.count) files, \(ByteCountFormatter.string(fromByteCount: batchBytes, countStyle: .file)))"
 
             var workable: [ArchiveFile] = []
+            var updatedFailures = failedPaths
             for file in batch {
                 if file.byteCount > maximumGitHubFileSize {
-                    failedPaths[file.relativePath] = "Exceeds GitHub's 100 MiB file limit."
+                    updatedFailures[file.relativePath] = "Exceeds GitHub's 100 MiB file limit."
                     append("Skipped \(file.relativePath): file exceeds 100 MiB.")
                     finishedThisRun += 1
-                    progress = Double(finishedThisRun) / Double(total)
                 } else {
                     workable.append(file)
                 }
             }
+            failedPaths = updatedFailures
+            progress = Double(finishedThisRun) / Double(total)
             guard !workable.isEmpty else { continue }
 
+            let finishedBeforeBatch = finishedThisRun
+            let workableCount = workable.count
+            let batchNumber = batchIndex + 1
+            let batchTotal = batches.count
             do {
-                var payload: [(path: String, data: Data)] = []
-                for file in workable {
-                    let data = try Data(contentsOf: file.localURL, options: .mappedIfSafe)
-                    guard Int64(data.count) == file.byteCount else {
-                        throw NSError(
-                            domain: "ZipBridge",
-                            code: 1,
-                            userInfo: [NSLocalizedDescriptionKey: "Local extracted file size changed for \(file.relativePath)."]
-                        )
-                    }
-                    payload.append((file.relativePath, data))
-                }
-
                 try await client.uploadBatch(
-                    files: payload,
+                    files: workable.map { (path: $0.relativePath, localURL: $0.localURL, byteCount: $0.byteCount) },
                     owner: owner,
                     repo: repo,
                     branch: branch,
-                    message: "ZipBridge fast batch \(batchIndex + 1)/\(batches.count) (\(workable.count) files)"
+                    message: "ZipBridge fast batch \(batchNumber)/\(batchTotal) (\(workableCount) files)",
+                    progress: { [weak self] completedBlobs, totalBlobs, inlineFiles in
+                        guard completedBlobs == totalBlobs || completedBlobs % 10 == 0 else { return }
+                        Task { @MainActor in
+                            guard let self, !Task.isCancelled else { return }
+                            let inlineNote = inlineFiles > 0 ? " + \(inlineFiles) inline" : ""
+                            self.currentAction = "Fast upload batch \(batchNumber)/\(batchTotal) — blobs \(completedBlobs)/\(totalBlobs)\(inlineNote)"
+                            let batchFraction = totalBlobs == 0 ? 1.0 : Double(completedBlobs) / Double(totalBlobs)
+                            self.progress = (Double(finishedBeforeBatch) + Double(workableCount) * batchFraction) / Double(total)
+                        }
+                    }
                 )
 
-                for file in workable {
-                    uploadedPaths.insert(file.relativePath)
-                    failedPaths.removeValue(forKey: file.relativePath)
-                    append("Uploaded \(file.relativePath) — batch commit.")
-                    finishedThisRun += 1
-                    progress = Double(finishedThisRun) / Double(total)
-                }
+                uploadedPaths.formUnion(workable.map(\.relativePath))
+                var clearedFailures = failedPaths
+                for file in workable { clearedFailures.removeValue(forKey: file.relativePath) }
+                failedPaths = clearedFailures
+                finishedThisRun += workableCount
+                progress = Double(finishedThisRun) / Double(total)
+                append("Uploaded batch \(batchNumber)/\(batchTotal) (\(workableCount) files) — commit.")
             } catch {
+                if Task.isCancelled { return }
+                var failures = failedPaths
                 for file in workable {
-                    failedPaths[file.relativePath] = error.localizedDescription
-                    append("Upload failed for \(file.relativePath): \(error.localizedDescription)")
-                    finishedThisRun += 1
-                    progress = Double(finishedThisRun) / Double(total)
+                    failures[file.relativePath] = error.localizedDescription
                 }
+                failedPaths = failures
+                finishedThisRun += workableCount
+                progress = Double(finishedThisRun) / Double(total)
+                append("Upload failed for batch \(batchNumber)/\(batchTotal): \(error.localizedDescription)")
                 currentAction = "Paused after upload failure"
                 break
             }
         }
+    }
+
+    /// Paths whose local Git blob SHA already matches the remote tree.
+    /// Runs off the main actor (called via Task.detached).
+    nonisolated static func identicalPaths(
+        _ files: [ArchiveFile],
+        remoteSHAs: [String: String]
+    ) -> Set<String> {
+        var identical = Set<String>()
+        for file in files {
+            guard let remoteSHA = remoteSHAs[file.relativePath],
+                  let data = try? Data(contentsOf: file.localURL, options: .mappedIfSafe),
+                  Int64(data.count) == file.byteCount else { continue }
+            var hasher = Insecure.SHA1()
+            hasher.update(data: Data("blob \(data.count)\0".utf8))
+            hasher.update(data: data)
+            let localSHA = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            if localSHA == remoteSHA { identical.insert(file.relativePath) }
+        }
+        return identical
     }
 
     private func uploadOne(
@@ -530,37 +586,35 @@ final class UploadViewModel: ObservableObject {
             let batchBytes = batch.reduce(Int64(0)) { $0 + $1.byteCount }
             currentAction = "Fast verify batch \(batchIndex + 1)/\(batches.count) (\(batch.count) files, \(ByteCountFormatter.string(fromByteCount: batchBytes, countStyle: .file)))"
 
-            var index = 0
-            while index < batch.count {
-                if Task.isCancelled { return }
-                let slice = Array(batch[index..<min(index + 4, batch.count)])
-                await withTaskGroup(of: VerificationIssue?.self) { group in
-                    for file in slice {
-                        group.addTask {
-                            await self.verifyOne(
-                                file,
-                                remote: remote,
-                                client: client,
-                                owner: owner,
-                                repo: repo,
-                                branch: branch
-                            )
-                        }
+            // Sliding window of 4; hashing runs off the main actor.
+            var nextIndex = 0
+            await withTaskGroup(of: VerificationIssue?.self) { group in
+                while nextIndex < min(4, batch.count) {
+                    let file = batch[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        await self.verifyOne(file, remote: remote, client: client, owner: owner, repo: repo, branch: branch)
                     }
-                    for await issue in group {
-                        if let issue {
-                            verificationIssues.append(issue)
-                        } else {
-                            verifiedCount += 1
+                }
+                for await issue in group {
+                    if let issue {
+                        verificationIssues.append(issue)
+                    } else {
+                        verifiedCount += 1
+                    }
+                    if nextIndex < batch.count {
+                        let file = batch[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            await self.verifyOne(file, remote: remote, client: client, owner: owner, repo: repo, branch: branch)
                         }
                     }
                 }
-                index += slice.count
             }
         }
     }
 
-    private func verifyOne(
+    private nonisolated func verifyOne(
         _ file: ArchiveFile,
         remote: [String: (size: Int, sha: String?)],
         client: GitHubClient,
