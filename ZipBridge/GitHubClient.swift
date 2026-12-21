@@ -26,6 +26,7 @@ struct GitTreeResponse: Decodable {
         let path: String
         let type: String
         let size: Int?
+        let sha: String?
     }
     let tree: [Item]
     let truncated: Bool
@@ -81,7 +82,12 @@ final class GitHubClient {
             guard let http = response as? HTTPURLResponse else { throw GitHubClientError.invalidResponse }
             if !(200...299).contains(http.statusCode) {
                 let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-                throw GitHubClientError.http(http.statusCode, payload?["message"] as? String ?? "Request failed.")
+                var message = payload?["message"] as? String ?? "Request failed."
+                if let errors = payload?["errors"] as? [[String: Any]] {
+                    let details = errors.compactMap { $0["message"] as? String }
+                    if !details.isEmpty { message += " " + details.joined(separator: "; ") }
+                }
+                throw GitHubClientError.http(http.statusCode, message)
             }
             return data
         } catch let urlError as URLError where urlError.code == .timedOut {
@@ -91,6 +97,12 @@ final class GitHubClient {
 
     private func pathComponent(_ value: String) -> String {
         let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
+    }
+
+    private func queryValue(_ value: String) -> String {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "&+=?#")
         return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
     }
 
@@ -123,7 +135,7 @@ final class GitHubClient {
     }
 
     func existingSHA(owner: String, repo: String, path: String, branch: String) async throws -> String? {
-        let ref = pathComponent(branch)
+        let ref = queryValue(branch)
         let route = "/repos/\(pathComponent(owner))/\(pathComponent(repo))/contents/\(encodedPath(path))?ref=\(ref)"
         do {
             let data = try await request(path: route)
@@ -134,11 +146,16 @@ final class GitHubClient {
     }
 
     /// Single-file upload via Contents API, with retries on conflict / timeout.
-    func upload(data: Data, owner: String, repo: String, path: String, branch: String, message: String) async throws {
+    func upload(data: Data, owner: String, repo: String, path: String, branch: String, message: String, knownExistingSHA: String?? = nil) async throws {
         var lastError: Error?
         for attempt in 1...5 {
             do {
-                let sha = try await existingSHA(owner: owner, repo: repo, path: path, branch: branch)
+                let sha: String?
+                if attempt == 1, let knownExistingSHA {
+                    sha = knownExistingSHA
+                } else {
+                    sha = try await existingSHA(owner: owner, repo: repo, path: path, branch: branch)
+                }
                 var payload: [String: Any] = [
                     "message": message,
                     "content": data.base64EncodedString(),
@@ -149,10 +166,13 @@ final class GitHubClient {
                 let route = "/repos/\(pathComponent(owner))/\(pathComponent(repo))/contents/\(encodedPath(path))"
                 _ = try await request(path: route, method: "PUT", body: body)
                 return
-            } catch GitHubClientError.http(let code, let message) where code == 409 || code == 400 || code == 422 {
+            } catch GitHubClientError.http(let code, let message) where code == 409 || code == 400 || code == 422 || code == 403 || code == 429 {
                 lastError = GitHubClientError.http(code, message)
                 if attempt < 5 {
-                    try await Task.sleep(nanoseconds: UInt64(attempt) * 400_000_000)
+                    // 403/429 here is usually GitHub's secondary rate limit:
+                    // back off much longer than for a plain conflict.
+                    let delay = (code == 403 || code == 429) ? UInt64(attempt) * 5_000_000_000 : UInt64(attempt) * 400_000_000
+                    try await Task.sleep(nanoseconds: delay)
                     continue
                 }
             } catch GitHubClientError.timedOut {
@@ -191,11 +211,16 @@ final class GitHubClient {
 
         let o = pathComponent(owner)
         let r = pathComponent(repo)
-        let refName = pathComponent(branch)
+        let refName = encodedPath(branch)
 
-        // 1. Current branch tip
-        let refData = try await request(path: "/repos/\(o)/\(r)/git/ref/heads/\(refName)")
-        let headSHA = try decoder.decode(RefResponse.self, from: refData).object.sha
+        // 1. Current branch tip (nil for an empty repository with no commits yet)
+        let headSHA: String?
+        do {
+            let refData = try await request(path: "/repos/\(o)/\(r)/git/ref/heads/\(refName)")
+            headSHA = try decoder.decode(RefResponse.self, from: refData).object.sha
+        } catch GitHubClientError.http(let code, _) where code == 404 || code == 409 {
+            headSHA = nil
+        }
 
         // 2. Create blobs (max 4 at a time)
         var blobSHAs: [(path: String, sha: String)] = []
@@ -227,10 +252,8 @@ final class GitHubClient {
                 "sha": entry.sha
             ]
         }
-        let treePayload: [String: Any] = [
-            "base_tree": headSHA,
-            "tree": treeItems
-        ]
+        var treePayload: [String: Any] = ["tree": treeItems]
+        if let headSHA { treePayload["base_tree"] = headSHA }
         let treeBody = try JSONSerialization.data(withJSONObject: treePayload)
         let treeData = try await request(path: "/repos/\(o)/\(r)/git/trees", method: "POST", body: treeBody)
         let treeSHA = try decoder.decode(TreeResponse.self, from: treeData).sha
@@ -239,14 +262,14 @@ final class GitHubClient {
         let commitPayload: [String: Any] = [
             "message": message,
             "tree": treeSHA,
-            "parents": [headSHA]
+            "parents": headSHA.map { [$0] } ?? []
         ]
         let commitBody = try JSONSerialization.data(withJSONObject: commitPayload)
         let commitData = try await request(path: "/repos/\(o)/\(r)/git/commits", method: "POST", body: commitBody)
         let commitSHA = try decoder.decode(CommitResponse.self, from: commitData).sha
 
         // 5. Move branch ref (retry once on conflict)
-        try await moveRef(owner: o, repo: r, refName: refName, commitSHA: commitSHA, treeItems: treeItems, message: message)
+        try await moveRef(owner: o, repo: r, branch: branch, refName: refName, commitSHA: commitSHA, treeItems: treeItems, message: message, createRef: headSHA == nil)
     }
 
     private func createBlob(owner: String, repo: String, data: Data, path: String) async throws -> (String, String) {
@@ -268,9 +291,10 @@ final class GitHubClient {
             } catch GitHubClientError.timedOut {
                 lastError = GitHubClientError.timedOut
                 try await Task.sleep(nanoseconds: UInt64(attempt) * 500_000_000)
-            } catch GitHubClientError.http(let code, let message) where code == 400 || code == 502 || code == 503 {
+            } catch GitHubClientError.http(let code, let message) where code == 400 || code == 403 || code == 429 || code == 502 || code == 503 {
                 lastError = GitHubClientError.http(code, message)
-                try await Task.sleep(nanoseconds: UInt64(attempt) * 400_000_000)
+                let delay = (code == 403 || code == 429) ? UInt64(attempt) * 5_000_000_000 : UInt64(attempt) * 400_000_000
+                try await Task.sleep(nanoseconds: delay)
             }
         }
         throw lastError ?? GitHubClientError.timedOut
@@ -279,11 +303,25 @@ final class GitHubClient {
     private func moveRef(
         owner: String,
         repo: String,
+        branch: String,
         refName: String,
         commitSHA: String,
         treeItems: [[String: Any]],
-        message: String
+        message: String,
+        createRef: Bool
     ) async throws {
+        if createRef {
+            // Empty repository: the branch does not exist yet, create it.
+            let createPayload: [String: Any] = ["ref": "refs/heads/\(branch)", "sha": commitSHA]
+            let createBody = try JSONSerialization.data(withJSONObject: createPayload)
+            do {
+                _ = try await request(path: "/repos/\(owner)/\(repo)/git/refs", method: "POST", body: createBody)
+                return
+            } catch GitHubClientError.http(let code, _) where code == 422 {
+                // Someone created the branch meanwhile: fall through to the
+                // normal move/conflict-retry path below.
+            }
+        }
         let refPayload: [String: Any] = ["sha": commitSHA, "force": false]
         let refBody = try JSONSerialization.data(withJSONObject: refPayload)
         do {
@@ -310,12 +348,12 @@ final class GitHubClient {
     }
 
     func remoteTree(owner: String, repo: String, branch: String) async throws -> GitTreeResponse {
-        let data = try await request(path: "/repos/\(pathComponent(owner))/\(pathComponent(repo))/git/trees/\(pathComponent(branch))?recursive=1")
+        let data = try await request(path: "/repos/\(pathComponent(owner))/\(pathComponent(repo))/git/trees/\(encodedPath(branch))?recursive=1")
         return try decoder.decode(GitTreeResponse.self, from: data)
     }
 
     func downloadRaw(owner: String, repo: String, branch: String, path: String) async throws -> Data {
-        let route = "/repos/\(pathComponent(owner))/\(pathComponent(repo))/contents/\(encodedPath(path))?ref=\(pathComponent(branch))"
+        let route = "/repos/\(pathComponent(owner))/\(pathComponent(repo))/contents/\(encodedPath(path))?ref=\(queryValue(branch))"
         let json = try await request(path: route)
         let object = try JSONSerialization.jsonObject(with: json) as? [String: Any]
         if let encoded = object?["content"] as? String, !encoded.isEmpty,
