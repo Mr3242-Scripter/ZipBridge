@@ -224,7 +224,7 @@ struct ContentView: View {
             HStack {
                 Text("Progress")
                 Spacer()
-                Text("\(model.uploadedPaths.count)/\(model.totalFiles)")
+                Text("\(model.displayCompletedFiles)/\(model.totalFiles)")
                     .foregroundColor(.secondary)
                     .monospacedDigit()
             }
