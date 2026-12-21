@@ -70,6 +70,10 @@ final class UploadViewModel: ObservableObject {
     @Published var currentAction = "Ready"
     @Published var logs: [String] = []
     @Published var uploadedPaths = Set<String>()
+    /// Live file counter including the batch currently uploading, so the
+    /// displayed count moves during a batch instead of only jumping when
+    /// the batch commits (which looked like a freeze at e.g. 673/2640).
+    @Published var liveCompletedCount = 0
     @Published var failedPaths: [String: String] = [:]
     @Published var verificationIssues: [VerificationIssue] = []
     @Published var verifiedCount = 0
@@ -91,6 +95,7 @@ final class UploadViewModel: ObservableObject {
 
     var totalFiles: Int { archive?.files.count ?? 0 }
     var completedFiles: Int { uploadedPaths.count }
+    var displayCompletedFiles: Int { max(uploadedPaths.count, liveCompletedCount) }
 
     func saveToken() {
         do {
@@ -163,6 +168,7 @@ final class UploadViewModel: ObservableObject {
             if let old = archive { try? FileManager.default.removeItem(at: old.extractionDirectory) }
             archive = extracted
             uploadedPaths = []
+            liveCompletedCount = 0
             failedPaths = [:]
             verificationIssues = []
             verifiedCount = 0
@@ -323,6 +329,7 @@ final class UploadViewModel: ObservableObject {
                     knownExistingSHA: treeKnown ? .some(knownSHAs[file.relativePath]) : nil
                 )
                 uploadedPaths.insert(file.relativePath)
+                liveCompletedCount = uploadedPaths.count
                 failedPaths.removeValue(forKey: file.relativePath)
                 append("Uploaded \(file.relativePath) — committed.")
             } catch {
@@ -364,6 +371,7 @@ final class UploadViewModel: ObservableObject {
                 }.value
                 if !already.isEmpty {
                     uploadedPaths.formUnion(already)
+                    liveCompletedCount = uploadedPaths.count
                     var updatedFailures = failedPaths
                     for path in already { updatedFailures.removeValue(forKey: path) }
                     failedPaths = updatedFailures
@@ -398,6 +406,7 @@ final class UploadViewModel: ObservableObject {
             guard !workable.isEmpty else { continue }
 
             let finishedBeforeBatch = finishedThisRun
+            let uploadedBeforeBatch = uploadedPaths.count
             let workableCount = workable.count
             let batchNumber = batchIndex + 1
             let batchTotal = batches.count
@@ -416,11 +425,19 @@ final class UploadViewModel: ObservableObject {
                             self.currentAction = "Fast upload batch \(batchNumber)/\(batchTotal) — blobs \(completedBlobs)/\(totalBlobs)\(inlineNote)"
                             let batchFraction = totalBlobs == 0 ? 1.0 : Double(completedBlobs) / Double(totalBlobs)
                             self.progress = (Double(finishedBeforeBatch) + Double(workableCount) * batchFraction) / Double(total)
+                            self.liveCompletedCount = max(self.uploadedPaths.count, uploadedBeforeBatch + Int(Double(workableCount) * batchFraction))
+                        }
+                    },
+                    status: { [weak self] message in
+                        Task { @MainActor in
+                            guard let self, !Task.isCancelled else { return }
+                            self.currentAction = "Batch \(batchNumber)/\(batchTotal) — \(message)"
                         }
                     }
                 )
 
                 uploadedPaths.formUnion(workable.map(\.relativePath))
+                liveCompletedCount = uploadedPaths.count
                 var clearedFailures = failedPaths
                 for file in workable { clearedFailures.removeValue(forKey: file.relativePath) }
                 failedPaths = clearedFailures
@@ -434,6 +451,7 @@ final class UploadViewModel: ObservableObject {
                     failures[file.relativePath] = error.localizedDescription
                 }
                 failedPaths = failures
+                liveCompletedCount = uploadedPaths.count
                 finishedThisRun += workableCount
                 progress = Double(finishedThisRun) / Double(total)
                 append("Upload failed for batch \(batchNumber)/\(batchTotal): \(error.localizedDescription)")
@@ -486,7 +504,10 @@ final class UploadViewModel: ObservableObject {
             path: file.relativePath,
             branch: branch,
             message: "Upload \(file.relativePath) via ZipBridge",
-            knownExistingSHA: knownExistingSHA
+            knownExistingSHA: knownExistingSHA,
+            status: { [weak self] message in
+                Task { @MainActor in self?.currentAction = message }
+            }
         )
     }
 
