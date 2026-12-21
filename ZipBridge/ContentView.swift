@@ -14,8 +14,8 @@ struct ContentView: View {
     private var success: Bool {
         model.verificationFinished &&
         model.verificationIssues.isEmpty &&
-        model.verifiedCount == model.totalFiles &&
-        model.totalFiles > 0
+        model.verifiedCount == model.verifiableFiles &&
+        model.verifiableFiles > 0
     }
 
     var body: some View {
@@ -62,7 +62,7 @@ struct ContentView: View {
                 fileListSection
             }
 
-            if model.verificationFinished || !model.verificationIssues.isEmpty {
+            if model.verificationFinished || !model.verificationIssues.isEmpty || !model.skippedPaths.isEmpty {
                 verificationSection
             }
 
@@ -267,7 +267,7 @@ struct ContentView: View {
 
     private var fileListSection: some View {
         Section {
-            ForEach(model.archive?.files ?? []) { file in
+            ForEach(Array((model.archive?.files ?? []).prefix(300))) { file in
                 HStack(spacing: 12) {
                     Image(systemName: statusIcon(for: file.relativePath))
                         .foregroundColor(statusColor(for: file.relativePath))
@@ -288,12 +288,21 @@ struct ContentView: View {
                         Text("Sent")
                             .font(.caption)
                             .foregroundColor(.green)
+                    } else if model.skippedPaths[file.relativePath] != nil {
+                        Text("Skipped")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
                     } else if model.failedPaths[file.relativePath] != nil {
                         Text("Issue")
                             .font(.caption)
                             .foregroundColor(.orange)
                     }
                 }
+            }
+            if model.totalFiles > 300 {
+                Text("…and \(model.totalFiles - 300) more files (list shortened to keep the app responsive).")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
             }
         } header: {
             Text("ZIP Contents")
@@ -303,15 +312,28 @@ struct ContentView: View {
     private var verificationSection: some View {
         Section {
             HStack {
-                Text(success ? "All files match" : "Issues found")
+                Text(success
+                     ? (model.skippedPaths.isEmpty ? "All files match — done" : "Done — all uploadable files match")
+                     : "Issues found")
                 Spacer()
                 Image(systemName: success ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
                     .foregroundColor(success ? .green : .orange)
             }
 
-            Text("\(model.verifiedCount) of \(model.totalFiles) files verified (Git blob SHA).")
+            Text("\(model.verifiedCount) of \(model.verifiableFiles) uploadable files verified (Git blob SHA).")
                 .font(.caption)
                 .foregroundColor(.secondary)
+
+            ForEach(model.skippedFiles) { file in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(file.relativePath)
+                        .font(.subheadline.weight(.medium))
+                    Text(model.skippedPaths[file.relativePath] ?? "Skipped.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                .padding(.vertical, 2)
+            }
 
             ForEach(model.verificationIssues) { issue in
                 VStack(alignment: .leading, spacing: 2) {
