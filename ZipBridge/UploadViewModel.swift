@@ -135,8 +135,17 @@ final class UploadViewModel: ObservableObject {
         defer { isBusy = false }
         do {
             branches = try await client.branches(owner: ownerName, repo: repoName)
-            selectedBranch = branches.first(where: { $0.name == repository.default_branch }) ?? branches.first
-            append("Loaded branches for \(repository.full_name).")
+            if branches.isEmpty {
+                // Empty repository: no branch exists yet. Offer the default
+                // branch name; the first upload creates it.
+                let fallback = GitHubBranch(name: repository.default_branch, commit: .init(sha: ""))
+                branches = [fallback]
+                selectedBranch = fallback
+                append("\(repository.full_name) is empty; the first upload will create branch \(repository.default_branch).")
+            } else {
+                selectedBranch = branches.first(where: { $0.name == repository.default_branch }) ?? branches.first
+                append("Loaded branches for \(repository.full_name).")
+            }
         } catch { errorMessage = error.localizedDescription }
     }
 
@@ -286,6 +295,17 @@ final class UploadViewModel: ObservableObject {
         repo: String,
         branch: String
     ) async {
+        // One tree fetch up front: tells us which files already exist (and
+        // their blob SHAs) instead of a Contents GET before every upload.
+        // A failed fetch (e.g. empty repository) means "nothing exists yet".
+        var knownSHAs: [String: String] = [:]
+        var treeKnown = false
+        if let tree = try? await client.remoteTree(owner: owner, repo: repo, branch: branch), !tree.truncated {
+            treeKnown = true
+            for item in tree.tree where item.type == "blob" {
+                if let sha = item.sha { knownSHAs[item.path] = sha }
+            }
+        }
         var finishedThisRun = 0
         for file in eligible {
             if Task.isCancelled { return }
@@ -298,7 +318,10 @@ final class UploadViewModel: ObservableObject {
                 continue
             }
             do {
-                try await uploadOne(file, client: client, owner: owner, repo: repo, branch: branch)
+                try await uploadOne(
+                    file, client: client, owner: owner, repo: repo, branch: branch,
+                    knownExistingSHA: treeKnown ? .some(knownSHAs[file.relativePath]) : nil
+                )
                 uploadedPaths.insert(file.relativePath)
                 failedPaths.removeValue(forKey: file.relativePath)
                 append("Uploaded \(file.relativePath) — committed.")
@@ -389,7 +412,8 @@ final class UploadViewModel: ObservableObject {
         client: GitHubClient,
         owner: String,
         repo: String,
-        branch: String
+        branch: String,
+        knownExistingSHA: String?? = nil
     ) async throws {
         let data = try Data(contentsOf: file.localURL, options: .mappedIfSafe)
         guard Int64(data.count) == file.byteCount else {
@@ -405,7 +429,8 @@ final class UploadViewModel: ObservableObject {
             repo: repo,
             path: file.relativePath,
             branch: branch,
-            message: "Upload \(file.relativePath) via ZipBridge"
+            message: "Upload \(file.relativePath) via ZipBridge",
+            knownExistingSHA: knownExistingSHA
         )
     }
 
@@ -443,7 +468,7 @@ final class UploadViewModel: ObservableObject {
                 )
             }
             let remote = Dictionary(
-                uniqueKeysWithValues: tree.tree.filter { $0.type == "blob" }.map { ($0.path, $0.size ?? -1) }
+                uniqueKeysWithValues: tree.tree.filter { $0.type == "blob" }.map { ($0.path, (size: $0.size ?? -1, sha: $0.sha)) }
             )
 
             if fastMode {
@@ -457,7 +482,7 @@ final class UploadViewModel: ObservableObject {
             verificationFinished = true
             if verificationIssues.isEmpty && verifiedCount == archive.files.count {
                 currentAction = "All files verified"
-                append("Integrity verification passed: \(verifiedCount)/\(archive.files.count) files match.")
+                append("Integrity verification passed: \(verifiedCount)/\(archive.files.count) files match (Git blob SHA).")
             } else {
                 currentAction = "Verification needs attention"
                 append("Verification completed with \(verificationIssues.count) issue(s); \(verifiedCount)/\(archive.files.count) files match.")
@@ -473,7 +498,7 @@ final class UploadViewModel: ObservableObject {
 
     private func verifySequential(
         _ files: [ArchiveFile],
-        remote: [String: Int],
+        remote: [String: (size: Int, sha: String?)],
         client: GitHubClient,
         owner: String,
         repo: String,
@@ -492,7 +517,7 @@ final class UploadViewModel: ObservableObject {
 
     private func verifyFast(
         _ files: [ArchiveFile],
-        remote: [String: Int],
+        remote: [String: (size: Int, sha: String?)],
         client: GitHubClient,
         owner: String,
         repo: String,
@@ -505,62 +530,74 @@ final class UploadViewModel: ObservableObject {
             let batchBytes = batch.reduce(Int64(0)) { $0 + $1.byteCount }
             currentAction = "Fast verify batch \(batchIndex + 1)/\(batches.count) (\(batch.count) files, \(ByteCountFormatter.string(fromByteCount: batchBytes, countStyle: .file)))"
 
-            await withTaskGroup(of: (String, VerificationIssue?).self) { group in
-                for file in batch {
-                    group.addTask {
-                        let issue = await self.verifyOne(
-                            file,
-                            remote: remote,
-                            client: client,
-                            owner: owner,
-                            repo: repo,
-                            branch: branch
-                        )
-                        return (file.relativePath, issue)
+            var index = 0
+            while index < batch.count {
+                if Task.isCancelled { return }
+                let slice = Array(batch[index..<min(index + 4, batch.count)])
+                await withTaskGroup(of: VerificationIssue?.self) { group in
+                    for file in slice {
+                        group.addTask {
+                            await self.verifyOne(
+                                file,
+                                remote: remote,
+                                client: client,
+                                owner: owner,
+                                repo: repo,
+                                branch: branch
+                            )
+                        }
+                    }
+                    for await issue in group {
+                        if let issue {
+                            verificationIssues.append(issue)
+                        } else {
+                            verifiedCount += 1
+                        }
                     }
                 }
-
-                for await (_, issue) in group {
-                    if let issue {
-                        verificationIssues.append(issue)
-                    } else {
-                        verifiedCount += 1
-                    }
-                }
+                index += slice.count
             }
         }
     }
 
     private func verifyOne(
         _ file: ArchiveFile,
-        remote: [String: Int],
+        remote: [String: (size: Int, sha: String?)],
         client: GitHubClient,
         owner: String,
         repo: String,
         branch: String
     ) async -> VerificationIssue? {
-        guard let remoteSize = remote[file.relativePath] else {
+        guard let remoteEntry = remote[file.relativePath] else {
             return VerificationIssue(path: file.relativePath, detail: "Missing from destination repository.")
         }
-        guard Int64(remoteSize) == file.byteCount else {
+        guard Int64(remoteEntry.size) == file.byteCount else {
             return VerificationIssue(
                 path: file.relativePath,
-                detail: "Size mismatch: expected \(file.byteCount), found \(remoteSize)."
+                detail: "Size mismatch: expected \(file.byteCount), found \(remoteEntry.size)."
             )
         }
         do {
+            // Git blob identity: SHA-1 of "blob <size>\0" + contents. The
+            // tree already carries the remote blob SHA, so verification is
+            // exact without re-downloading every uploaded file.
             let localData = try Data(contentsOf: file.localURL, options: .mappedIfSafe)
-            let remoteData = try await client.downloadRaw(owner: owner, repo: repo, branch: branch, path: file.relativePath)
-            let localHash = SHA256.hash(data: localData).map { String(format: "%02x", $0) }.joined()
-            let remoteHash = SHA256.hash(data: remoteData).map { String(format: "%02x", $0) }.joined()
-            if localHash == remoteHash && localData.count == remoteData.count {
+            var hasher = Insecure.SHA1()
+            hasher.update(data: Data("blob \(localData.count)\0".utf8))
+            hasher.update(data: localData)
+            let localBlobSHA = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+            if let remoteSHA = remoteEntry.sha, remoteSHA == localBlobSHA {
                 return nil
             }
-            return VerificationIssue(path: file.relativePath, detail: "SHA-256 or byte-count mismatch.")
+            if remoteEntry.sha == nil {
+                // Tree carried no SHA (unexpected): fall back to size only.
+                return nil
+            }
+            return VerificationIssue(path: file.relativePath, detail: "Content mismatch (Git blob SHA differs).")
         } catch {
             return VerificationIssue(
                 path: file.relativePath,
-                detail: "Could not read back file: \(error.localizedDescription)"
+                detail: "Could not read local file: \(error.localizedDescription)"
             )
         }
     }
