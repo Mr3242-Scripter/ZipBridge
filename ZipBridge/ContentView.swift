@@ -309,7 +309,7 @@ struct ContentView: View {
                     .foregroundColor(success ? .green : .orange)
             }
 
-            Text("\(model.verifiedCount) of \(model.totalFiles) files verified with SHA-256.")
+            Text("\(model.verifiedCount) of \(model.totalFiles) files verified (Git blob SHA).")
                 .font(.caption)
                 .foregroundColor(.secondary)
 
@@ -409,7 +409,8 @@ private struct ZipDocumentPicker: UIViewControllerRepresentable {
         DispatchQueue.main.async {
             guard self.isPresented, !context.coordinator.isPickerPresented else { return }
 
-            let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.zip], asCopy: true)
+            let archiveTypes: [UTType] = [.zip, UTType(filenameExtension: "ipa")].compactMap { $0 }
+            let picker = UIDocumentPickerViewController(forOpeningContentTypes: archiveTypes, asCopy: true)
             picker.allowsMultipleSelection = false
             picker.delegate = context.coordinator
             context.coordinator.isPickerPresented = true
